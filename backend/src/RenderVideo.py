@@ -102,7 +102,11 @@ class Render:
         dynamic_scaled_optical_flow: bool = False,
         ensemble: bool = False,
         output_to_mpv: bool = False,
+        upscale_first: bool = True,
     ):
+        # upscale_first=True: upscale each frame, then interpolate the upscaled frames.
+        # upscale_first=False: original behaviour (interpolate at source resolution, then upscale every output frame).
+        self.upscale_first = upscale_first
         self.inputFile = inputFile
         self.backend = backend
         self.upscaleModel = upscaleModel
@@ -221,6 +225,8 @@ class Render:
         
         log(f"Upscale Times: {self.override_upscale_scale if self.override_upscale_scale else self.upscaleTimes}")
         log(f"Interpolate Factor: {self.interpolateFactor}")
+        if self.interpolateModel and self.upscaleModel:
+            log("Pipeline order: " + ("upscale -> interpolate" if self.upscale_first else "interpolate -> upscale"))
         log(f"Total Output Frames: {self.totalOutputFrames}")
         log("Model Scale: " + str(self.modelScale))
         log("HDR Mode: " + str(hdr_mode))
@@ -342,6 +348,11 @@ class Render:
                 for extraRestoration in self.extraRestorationModels:
                     frame = extraRestoration(frame)
 
+                if self.upscale_first:
+                    self.processFrameUpscaleFirst(frame, frames_rendered)
+                    frames_rendered += int(self.ceilInterpolateFactor)
+                    continue
+
                 if self.interpolateModel:
                     sceneDetect = self.sceneDetect.detect(frame)
                     interpolated_frames = self.interpolateOption(
@@ -399,6 +410,81 @@ class Render:
         print(profiler.output_text(unicode=True, color=True))
         """
     
+    def emitFrame(self, frame, frames_rendered):
+        """Preview + queue one finished (output-resolution) frame for encoding."""
+        frameBytes = frame.get_frame_bytes() if type(frame) != bytes else frame
+        self.informationHandler.setPreviewFrame(frameBytes)
+        self.informationHandler.setFramesRendered(frames_rendered)
+        self.writeBuffer.writeQueue.put(frameBytes)
+
+    def resizeToOverrideScale(self, frame):
+        """
+        Applies --override_upscale_scale (e.g. a 4x model run at 2x output) and always
+        returns a Frame at the final output resolution, so it can be fed to the interpolator.
+        On pytorch/tensorrt the resize happens on the GPU (area filter for downscaling)
+        instead of copying the full-size frame to the CPU and resizing with OpenCV.
+        """
+        if not self.override_upscale_scale:
+            return frame
+        targetWidth = self.width * self.override_upscale_scale
+        targetHeight = self.height * self.override_upscale_scale
+
+        if self.backend in ("pytorch", "tensorrt"):
+            import torch
+            import torch.nn.functional as F
+            from .utils.Frame import Frame
+
+            with torch.inference_mode():
+                tensor = frame.get_frame_tensor()
+                if targetWidth < tensor.shape[-1] or targetHeight < tensor.shape[-2]:
+                    tensor = F.interpolate(tensor, size=(targetHeight, targetWidth), mode="area")
+                else:
+                    tensor = F.interpolate(
+                        tensor, size=(targetHeight, targetWidth), mode="bicubic", align_corners=False
+                    ).clamp_(0.0, 1.0)
+            resized = Frame(
+                self.backend, targetWidth, targetHeight,
+                device=frame.device, gpu_id=frame.gpu_id, hdr_mode=self.hdr_mode, dtype=frame.dtype,
+            )
+            resized.set_frame_tensor(tensor)
+            return resized
+
+        # ncnn / directml: frames are byte buffers, keep the original CPU resize
+        from .utils.Frame import Frame
+
+        resizedBytes = resize_image_bytes(
+            frame.get_frame_bytes(),
+            width=self.width * self.modelScale,
+            height=self.height * self.modelScale,
+            target_width=targetWidth,
+            target_height=targetHeight,
+        )
+        resized = Frame(
+            self.backend, targetWidth, targetHeight,
+            device=frame.device, gpu_id=frame.gpu_id, hdr_mode=self.hdr_mode, dtype=frame.dtype,
+        )
+        resized.set_frame_bytes(resizedBytes)
+        return resized
+
+    def processFrameUpscaleFirst(self, frame, frames_rendered):
+        """
+        Upscale first, then interpolate the upscaled frames.
+        Interpolated frames between the previous and the current frame are emitted
+        first, then the current frame, matching the original output order.
+        """
+        # scene detection stays on the (smaller) source frame; it is stateful, so call it once per source frame
+        transition = self.sceneDetect.detect(frame) if self.interpolateModel else False
+
+        if self.upscaleModel:
+            frame = self.upscaleOption(frame)
+        frame = self.resizeToOverrideScale(frame)
+
+        if self.interpolateModel:
+            for interpolatedFrame in self.interpolateOption(img1=frame, transition=transition):
+                self.emitFrame(interpolatedFrame, frames_rendered)
+
+        self.emitFrame(frame, frames_rendered)
+
     def upscalePytorchObject(self, modelPath=None):
         from .pytorch.UpscaleTorch import UpscalePytorch
         return UpscalePytorch(
@@ -498,13 +584,25 @@ class Render:
         else:
             log("Scene Detection Disabled")
 
+        # Scene detection always runs on the source-resolution frame (cheaper).
+        # The interpolator, however, receives upscaled frames when upscale_first is set,
+        # so it has to be built (and its TensorRT engine sized) for the output resolution.
+        if self.upscale_first:
+            interpScale = int(self.override_upscale_scale) if self.override_upscale_scale else int(self.modelScale)
+        else:
+            interpScale = 1
+        interpWidth = self.width * interpScale
+        interpHeight = self.height * interpScale
+        if interpScale != 1:
+            log(f"Interpolation resolution: {interpWidth}x{interpHeight}")
+
         if self.backend == "ncnn":
             from .ncnn.InterpolateNCNN import InterpolateRIFENCNN
 
             self.interpolateOption = InterpolateRIFENCNN(
                 interpolateModelPath=self.interpolateModel,
-                width=self.width,
-                height=self.height,
+                width=interpWidth,
+                height=interpHeight,
                 gpuid=self.ncnn_gpu_id,
                 max_timestep=self.maxTimestep,
                 interpolateFactor=self.ceilInterpolateFactor,
@@ -521,8 +619,8 @@ class Render:
             )(
                 modelPath=self.interpolateModel,
                 ceilInterpolateFactor=self.ceilInterpolateFactor,
-                width=self.width,
-                height=self.height,
+                width=interpWidth,
+                height=interpHeight,
                 device=self.device,
                 dtype=self.precision,
                 backend=self.backend,

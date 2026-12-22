@@ -175,6 +175,7 @@ class HandleApplication:
             dynamic_scaled_optical_flow=self.args.dynamic_scaled_optical_flow,
             ensemble=self.args.ensemble,
             output_to_mpv=self.args.output_to_mpv,
+            upscale_first=not self.args.interpolate_first,
         )
         
 
@@ -456,6 +457,12 @@ class HandleApplication:
             help="Memory ID to share preview on",
             type=str,
             default=None,
+        )
+        parser.add_argument(
+            "--interpolate_first",
+            help="Restore the original order (interpolate at source resolution, then upscale every output frame). By default frames are upscaled first and the upscaled frames are interpolated.",
+            action="store_true",
+            default=False,
         )
         parser.add_argument(
             "--output_to_mpv",
